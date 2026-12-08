@@ -213,6 +213,14 @@
       <p>Find bug reports, feature requests, and other feedback in app store reviews.</p>
     </header>
 
+    <section class="form-card" aria-label="Model selection" style="margin-bottom:16px">
+      <label for="model-select">Classification model</label>
+      <select id="model-select" aria-describedby="model-help">
+        <option value="baseline">TF-IDF + Logistic Regression</option>
+      </select>
+      <p id="model-help" class="help">The baseline model is selected by default. LSTM appears when its checkpoint is installed.</p>
+    </section>
+
     <nav class="modes" aria-label="Classification mode">
       <button type="button" data-mode="single" aria-controls="single" aria-pressed="true">Single review</button>
       <button type="button" data-mode="batch" aria-controls="batch" aria-pressed="false">CSV batch</button>
@@ -302,6 +310,8 @@
       empty: ["Empty review", "The row has no review text."],
     };
     const pageSize = 25;
+    const modelSelect = document.getElementById("model-select");
+    let selectedModel = "baseline";
     const modes = document.querySelectorAll(".modes button");
     const reviewInput = document.getElementById("review");
     const predictionLabel = document.getElementById("prediction-label");
@@ -340,6 +350,31 @@
         reviewInput.focus();
       });
     }
+
+    async function loadAvailableModels() {
+      try {
+        const response = await fetch("/api/models");
+        if (!response.ok) return;
+        const result = await response.json();
+        modelSelect.replaceChildren();
+        for (const model of result.models) {
+          modelSelect.add(new Option(model.name, model.id));
+        }
+        selectedModel = result.default || "baseline";
+        modelSelect.value = selectedModel;
+        if (!result.models.some((model) => model.id === "lstm")) {
+          document.getElementById("model-help").textContent =
+            "LSTM is not installed yet. Train it with source_code/train_lstm.py and configure REVIEW_CLASSIFIER_LSTM_MODEL to enable it.";
+        } else {
+          document.getElementById("model-help").textContent =
+            "Choose either the baseline or the trained LSTM model for single and batch classification.";
+        }
+      } catch (_) {
+        document.getElementById("model-help").textContent =
+          "Could not load model availability. The API default will be used.";
+      }
+    }
+    modelSelect.addEventListener("change", () => { selectedModel = modelSelect.value; });
 
     function showError(element, message) {
       element.textContent = message;
@@ -381,12 +416,12 @@
       try {
         const result = await requestPrediction("/api/predict", {
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({review}),
+          body: JSON.stringify({review, model: selectedModel}),
         });
         if (reviewInput.value !== review) return;
         const [label, detail] = categories[result.label];
         predictionLabel.textContent = label;
-        predictionDetail.textContent = detail;
+        predictionDetail.textContent = detail + " Model: " + (result.model === "lstm" ? "LSTM" : "TF-IDF + Logistic Regression") + ".";
       } catch (error) {
         if (reviewInput.value === review) showError(singleError, error.message);
       } finally {
@@ -422,7 +457,7 @@
       }
       tableBody.replaceChildren(output);
       const range = shown.length ? (start + 1) + "–" + (start + shown.length) : "0";
-      batchSummary.textContent = batchFileName + " · Showing " + range + " of " + matching.length;
+      batchSummary.textContent = batchFileName + " · " + (selectedModel === "lstm" ? "LSTM" : "TF-IDF + Logistic Regression") + " · Showing " + range + " of " + matching.length;
       pagination.hidden = matching.length <= pageSize;
       prevPage.disabled = page === 0;
       nextPage.disabled = start + pageSize >= matching.length;
@@ -436,7 +471,7 @@
       try {
         const form = new FormData();
         form.append("file", file);
-        batchRows = await requestPrediction("/api/predict-batch", {body: form});
+        batchRows = await requestPrediction("/api/predict-batch?model=" + encodeURIComponent(selectedModel), {body: form});
         batchFileName = file.name;
         filter.replaceChildren(new Option("All categories", ""));
         for (const [key, category] of Object.entries(categories)) {
@@ -467,6 +502,7 @@
     filter.addEventListener("change", () => { page = 0; renderBatch(); });
     prevPage.addEventListener("click", () => { page -= 1; renderBatch(); });
     nextPage.addEventListener("click", () => { page += 1; renderBatch(); });
+    loadAvailableModels();
   </script>
 </body>
 </html>
