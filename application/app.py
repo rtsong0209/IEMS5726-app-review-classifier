@@ -1,4 +1,4 @@
-"""Serve the app review classifier and its local demo."""
+"""Serve the app review classifier with selectable baseline and LSTM models."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,26 +13,47 @@ from fastapi.responses import FileResponse
 import joblib
 from pydantic import BaseModel, Field
 
+from application.lstm_classifier import LSTMClassifier
+
 
 APP_DIR = Path(__file__).resolve().parent
-DEFAULT_MODEL = APP_DIR.parent / "artifacts" / "baseline" / "model.joblib"
+ROOT = APP_DIR.parent
+DEFAULT_BASELINE_MODEL = ROOT / "artifacts" / "baseline" / "model.joblib"
+DEFAULT_LSTM_MODEL = ROOT / "artifacts" / "lstm" / "selected" / "model.pt"
 MAX_REVIEW_LENGTH = 10_000
 MAX_CSV_BYTES = 5 * 1024 * 1024
 MAX_CSV_ROWS = 5_000
 REVIEW_LABELS = {"bug_report", "feature_request", "user_experience", "rating"}
+MODEL_NAMES = {"baseline": "TF-IDF + Logistic Regression", "lstm": "LSTM"}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    model_path = Path(os.environ.get("REVIEW_CLASSIFIER_MODEL", DEFAULT_MODEL))
-    if not model_path.is_file():
+    models = {}
+    baseline_path = Path(os.environ.get("REVIEW_CLASSIFIER_MODEL", DEFAULT_BASELINE_MODEL))
+    lstm_path = Path(os.environ.get("REVIEW_CLASSIFIER_LSTM_MODEL", DEFAULT_LSTM_MODEL))
+
+    if baseline_path.is_file():
+        baseline = joblib.load(baseline_path)
+        if set(getattr(baseline, "classes_", ())) != REVIEW_LABELS:
+            raise RuntimeError("The baseline checkpoint must predict the four project labels.")
+        models["baseline"] = baseline
+
+    if lstm_path.is_file():
+        try:
+            lstm = LSTMClassifier(lstm_path)
+            if set(lstm.classes_) != REVIEW_LABELS:
+                raise RuntimeError("The LSTM checkpoint must predict the four project labels.")
+            models["lstm"] = lstm
+        except Exception as error:
+            raise RuntimeError(f"Could not load LSTM checkpoint at {lstm_path}: {error}") from error
+
+    if not models:
         raise RuntimeError(
-            f"Model checkpoint missing at {model_path}. Run source_code/train_baseline.py first."
+            "No model checkpoint found. Train or download the baseline model, then set "
+            "REVIEW_CLASSIFIER_MODEL if it is stored outside artifacts/baseline/."
         )
-    classifier = joblib.load(model_path)
-    if set(getattr(classifier, "classes_", ())) != REVIEW_LABELS:
-        raise RuntimeError("The checkpoint must predict the four project labels.")
-    app.state.classifier = classifier
+    app.state.models = models
     yield
 
 
@@ -41,6 +62,7 @@ app = FastAPI(title="App Review Classifier", lifespan=lifespan)
 
 class ReviewInput(BaseModel):
     review: str = Field(min_length=1, max_length=MAX_REVIEW_LENGTH)
+    model: str = Field(default="baseline", pattern="^(baseline|lstm)$")
 
 
 class ClassifiedRow(BaseModel):
@@ -51,6 +73,17 @@ class ClassifiedRow(BaseModel):
 
 def normalize_review(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+def get_model(request: Request, model_name: str):
+    models = request.app.state.models
+    if model_name not in models:
+        available = ", ".join(models)
+        raise HTTPException(
+            status_code=503,
+            detail=f"{MODEL_NAMES.get(model_name, model_name)} is not configured. Available models: {available}.",
+        )
+    return models[model_name]
 
 
 def read_csv_rows(raw: bytes) -> list[ClassifiedRow]:
@@ -88,6 +121,18 @@ def home() -> FileResponse:
     return FileResponse(APP_DIR / "index.html")
 
 
+@app.get("/api/models")
+def list_models(request: Request) -> dict:
+    models = request.app.state.models
+    return {
+        "models": [
+            {"id": key, "name": MODEL_NAMES[key], "default": key == "baseline"}
+            for key in ("baseline", "lstm") if key in models
+        ],
+        "default": "baseline" if "baseline" in models else next(iter(models)),
+    }
+
+
 @app.post("/api/predict")
 def predict(data: ReviewInput, request: Request) -> dict[str, str]:
     review = normalize_review(data.review)
@@ -95,16 +140,24 @@ def predict(data: ReviewInput, request: Request) -> dict[str, str]:
         raise HTTPException(422, "Enter a review to classify.")
     if len(review) > MAX_REVIEW_LENGTH:
         raise HTTPException(422, "Keep the review within 10,000 characters.")
-    label = request.app.state.classifier.predict([review])[0]
-    return {"label": str(label)}
+    classifier = get_model(request, data.model)
+    label = classifier.predict([review])[0]
+    return {"label": str(label), "model": data.model}
 
 
 @app.post("/api/predict-batch")
-def predict_batch(file: UploadFile, request: Request) -> list[ClassifiedRow]:
+def predict_batch(
+    file: UploadFile,
+    request: Request,
+    model: str = "baseline",
+) -> list[ClassifiedRow]:
+    if model not in {"baseline", "lstm"}:
+        raise HTTPException(422, "Choose baseline or lstm as the model.")
+    classifier = get_model(request, model)
     rows = read_csv_rows(file.file.read(MAX_CSV_BYTES + 1))
     non_empty = [row for row in rows if row.review]
     if non_empty:
-        labels = request.app.state.classifier.predict([row.review for row in non_empty])
+        labels = classifier.predict([row.review for row in non_empty])
         for row, label in zip(non_empty, labels, strict=True):
             row.label = str(label)
     return rows
