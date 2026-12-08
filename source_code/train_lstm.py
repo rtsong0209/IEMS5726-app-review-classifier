@@ -5,8 +5,6 @@ from collections import Counter
 import csv
 import json
 from pathlib import Path
-import re
-from tempfile import mkdtemp
 
 import torch
 from torch import nn
