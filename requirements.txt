@@ -6,3 +6,4 @@ matplotlib==3.11.2
 fastapi==0.165.2
 uvicorn==0.56.0
 python-multipart==0.0.34
+pytest==8.4.2
