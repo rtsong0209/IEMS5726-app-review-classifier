@@ -14,7 +14,7 @@ from matplotlib.ticker import PercentFormatter
 import torch
 
 from train_baseline import DEFAULT_DATA_DIR, DEFAULT_OUTPUT_DIR as BASELINE_DIR, ROOT, evaluate
-from train_lstm import ReviewLSTM, encode_review, pad_reviews
+from lstm_model import ReviewLSTM, encode_review, pad_reviews
 
 
 MODEL_NAMES = {
